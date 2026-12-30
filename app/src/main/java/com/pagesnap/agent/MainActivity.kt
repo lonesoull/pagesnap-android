@@ -16,6 +16,8 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -36,11 +38,13 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvOverlayStatus: TextView
     private lateinit var tvAccessStatus: TextView
+    private lateinit var tvAudioStatus: TextView
     private lateinit var tvInstallStatus: TextView
     private lateinit var tvUpdateStatus: TextView
     private lateinit var etGithubRepo: EditText
 
-    private var checkedUpdateThisLaunch = false
+    private var lastUpdateCheckMs = 0L
+    private var updateInProgress = false
 
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -58,9 +62,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val notifPermissionLauncher = registerForActivityResult(
+    private val runtimePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* handled */ }
+    ) {
+        refreshPermissionStatuses()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,7 +75,7 @@ class MainActivity : AppCompatActivity() {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
             ) {
-                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                runtimePermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
         setContentView(buildDashboardUi())
@@ -78,10 +84,11 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionStatuses()
-        // Automatically check GitHub Releases whenever the user opens/returns to the app
-        if (!checkedUpdateThisLaunch) {
-            checkedUpdateThisLaunch = true
-            runUpdateCheck(silentIfUpToDate = true)
+        // Auto-refresh updates every time the user closes and reopens the app (10s cooldown avoids installer loop)
+        val now = System.currentTimeMillis()
+        val autoEnabled = prefs.getBoolean("auto_update_on_open", true)
+        if (autoEnabled && !updateInProgress && (now - lastUpdateCheckMs > 10_000L)) {
+            runUpdateCheck(silentIfUpToDate = true, autoDownload = true)
         }
     }
 
@@ -106,13 +113,12 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#F8FAFC"))
         })
         root.addView(TextView(this).apply {
-            text = "v${BuildConfig.VERSION_NAME} • Auto & On-Demand Single-PDF Capture"
+            text = "v${BuildConfig.VERSION_NAME} • PDF Capture + 60fps HQ Video/Audio"
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, (4 * dp).toInt(), 0, (16 * dp).toInt())
         })
 
-        // Primary Launch Button
         root.addView(makeActionButton("▶ Launch Floating HUD & Capture", "#16A34A") {
             launchCaptureService()
         })
@@ -125,6 +131,9 @@ class MainActivity : AppCompatActivity() {
         tvAccessStatus = makeStatusRow(permCard, "Accessibility (Vol-Down + Auto-Scroll)", "Grant") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
+        tvAudioStatus = makeStatusRow(permCard, "Audio Recording (Internal / Mic)", "Grant") {
+            runtimePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
         tvInstallStatus = makeStatusRow(permCard, "Install Updates (GitHub APK)", "Grant") {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
@@ -132,8 +141,8 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(permCard)
 
-        // Capture Triggers Card
-        val modeCard = makeCard("2. Capture Modes")
+        // Screenshot Modes Card
+        val modeCard = makeCard("2. PDF Screenshot Modes")
         val s = SessionController.state.value.settings
         modeCard.addView(makeToggle("Triple-Tap Edge Strip (On-Demand)", s.tripleTapEnabled) { checked ->
             updateSettings { it.copy(tripleTapEnabled = checked) }
@@ -149,8 +158,58 @@ class MainActivity : AppCompatActivity() {
         })
         root.addView(modeCard)
 
+        // Video & Audio Recording Card
+        val videoCard = makeCard("3. High-Quality Video & Audio (MP4)")
+        videoCard.addView(TextView(this).apply {
+            text = "1080p • Up to 60 fps • 16 Mbps H.264 • 48 kHz 192 kbps AAC"
+            textSize = 11f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 0, 0, (6 * dp).toInt())
+        })
+        val radioGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val rbInternal = RadioButton(this).apply {
+            id = 101
+            text = "Internal App Audio (Android 10+)"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+        }
+        val rbMic = RadioButton(this).apply {
+            id = 102
+            text = "Microphone"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+        }
+        val rbMuted = RadioButton(this).apply {
+            id = 103
+            text = "Muted (Video Only)"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+        }
+        radioGroup.addView(rbInternal)
+        radioGroup.addView(rbMic)
+        radioGroup.addView(rbMuted)
+        radioGroup.check(
+            when (s.audioSourceMode) {
+                AudioSourceMode.INTERNAL -> 101
+                AudioSourceMode.MICROPHONE -> 102
+                AudioSourceMode.MUTED -> 103
+            }
+        )
+        radioGroup.setOnCheckedChangeListener { _, checkedId ->
+            val mode = when (checkedId) {
+                101 -> AudioSourceMode.INTERNAL
+                102 -> AudioSourceMode.MICROPHONE
+                else -> AudioSourceMode.MUTED
+            }
+            updateSettings { it.copy(audioSourceMode = mode) }
+        }
+        videoCard.addView(radioGroup)
+        root.addView(videoCard)
+
         // GitHub Direct Auto-Updater Card
-        val updateCard = makeCard("3. GitHub Direct Updates")
+        val updateCard = makeCard("4. GitHub Direct Updates")
         val savedRepo = prefs.getString("github_repo", BuildConfig.DEFAULT_GITHUB_REPO) ?: ""
         etGithubRepo = EditText(this).apply {
             hint = "username/repo (e.g. yourname/pagesnap-android)"
@@ -169,10 +228,15 @@ class MainActivity : AppCompatActivity() {
         }
         updateCard.addView(tvUpdateStatus)
 
+        val autoChk = makeToggle("Auto-update on close & reopen", prefs.getBoolean("auto_update_on_open", true)) { checked ->
+            prefs.edit().putBoolean("auto_update_on_open", checked).apply()
+        }
+        updateCard.addView(autoChk)
+
         updateCard.addView(makeActionButton("↻ Refresh & Check GitHub Update", "#0284C7") {
             val repo = etGithubRepo.text.toString().trim()
             prefs.edit().putString("github_repo", repo).apply()
-            runUpdateCheck(silentIfUpToDate = false)
+            runUpdateCheck(silentIfUpToDate = false, autoDownload = true)
         })
         root.addView(updateCard)
 
@@ -198,6 +262,10 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPermissionStatuses() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasAccess = PageSnapAccessibilityService.isEnabled()
+        val hasAudio = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
         val hasInstall = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             packageManager.canRequestPackageInstalls()
         } else true
@@ -208,11 +276,14 @@ class MainActivity : AppCompatActivity() {
         tvAccessStatus.text = if (hasAccess) "✓ Ready" else "⚠ Tap Grant"
         tvAccessStatus.setTextColor(Color.parseColor(if (hasAccess) "#22C55E" else "#F59E0B"))
 
+        tvAudioStatus.text = if (hasAudio) "✓ Ready" else "⚠ Tap Grant"
+        tvAudioStatus.setTextColor(Color.parseColor(if (hasAudio) "#22C55E" else "#F59E0B"))
+
         tvInstallStatus.text = if (hasInstall) "✓ Ready" else "Optional"
         tvInstallStatus.setTextColor(Color.parseColor(if (hasInstall) "#22C55E" else "#94A3B8"))
     }
 
-    private fun runUpdateCheck(silentIfUpToDate: Boolean) {
+    private fun runUpdateCheck(silentIfUpToDate: Boolean, autoDownload: Boolean = true) {
         val repo = prefs.getString("github_repo", BuildConfig.DEFAULT_GITHUB_REPO)?.trim() ?: ""
         if (repo.isBlank() || !repo.contains("/")) {
             if (!silentIfUpToDate) {
@@ -221,6 +292,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        lastUpdateCheckMs = System.currentTimeMillis()
+        updateInProgress = true
         tvUpdateStatus.text = "Checking GitHub Releases…"
         uiScope.launch {
             try {
@@ -229,25 +302,17 @@ class MainActivity : AppCompatActivity() {
                     tvUpdateStatus.text = "Up to date (v${BuildConfig.VERSION_NAME})."
                     return@launch
                 }
-                tvUpdateStatus.text = "New version ${update.tagName} available!"
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Update Ready (${update.tagName})")
-                    .setMessage("Download and install the latest PageSnap APK from GitHub now?")
-                    .setPositiveButton("Update Now") { _, _ ->
-                        tvUpdateStatus.text = "Downloading ${update.tagName}…"
-                        uiScope.launch {
-                            try {
-                                GitHubUpdater.downloadAndPromptInstall(this@MainActivity, update)
-                                tvUpdateStatus.text = "Installer opened for ${update.tagName}."
-                            } catch (e: Exception) {
-                                tvUpdateStatus.text = "Download failed: ${e.message}"
-                            }
-                        }
-                    }
-                    .setNegativeButton("Later", null)
-                    .show()
+                if (autoDownload) {
+                    tvUpdateStatus.text = "Downloading ${update.tagName} automatically…"
+                    GitHubUpdater.downloadAndPromptInstall(this@MainActivity, update)
+                    tvUpdateStatus.text = "Ready — tap Update to finish ${update.tagName}."
+                } else {
+                    tvUpdateStatus.text = "New version ${update.tagName} available!"
+                }
             } catch (e: Exception) {
-                tvUpdateStatus.text = "Update check failed: ${e.message}"
+                tvUpdateStatus.text = "Update failed: ${e.message}"
+            } finally {
+                updateInProgress = false
             }
         }
     }

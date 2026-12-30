@@ -5,13 +5,22 @@ import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.abs
 
+enum class AudioSourceMode {
+    INTERNAL,
+    MICROPHONE,
+    MUTED
+}
+
 data class CaptureSettings(
     val tripleTapEnabled: Boolean = true,
     val volumeDownEnabled: Boolean = true,
     val autoPageChangeEnabled: Boolean = true,
     val autoScrollEnabled: Boolean = false,
     val settleDelayMs: Long = 900L,
-    val diffThreshold: Double = 5.0
+    val diffThreshold: Double = 5.0,
+    val audioSourceMode: AudioSourceMode = AudioSourceMode.INTERNAL,
+    val videoFps: Int = 60,
+    val videoBitrateMbps: Int = 16
 )
 
 data class SessionUiState(
@@ -19,6 +28,8 @@ data class SessionUiState(
     val active: Boolean = false,
     val paused: Boolean = false,
     val autoScrolling: Boolean = false,
+    val videoRecording: Boolean = false,
+    val videoDurationSec: Int = 0,
     val count: Int = 0,
     val toast: String = "Ready",
     val settings: CaptureSettings = CaptureSettings()
