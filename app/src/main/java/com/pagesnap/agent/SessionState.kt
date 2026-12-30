@@ -1,9 +1,17 @@
 package com.pagesnap.agent
 
+import android.content.Context
 import android.graphics.Bitmap
+import java.io.File
 import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.abs
+
+enum class AudioSourceMode {
+    INTERNAL,
+    MICROPHONE,
+    MUTED
+}
 
 data class CaptureSettings(
     val tripleTapEnabled: Boolean = true,
@@ -11,7 +19,10 @@ data class CaptureSettings(
     val autoPageChangeEnabled: Boolean = true,
     val autoScrollEnabled: Boolean = false,
     val settleDelayMs: Long = 900L,
-    val diffThreshold: Double = 5.0
+    val diffThreshold: Double = 5.0,
+    val audioSourceMode: AudioSourceMode = AudioSourceMode.INTERNAL,
+    val videoFps: Int = 60,
+    val videoBitrateMbps: Int = 16
 )
 
 data class SessionUiState(
@@ -19,6 +30,8 @@ data class SessionUiState(
     val active: Boolean = false,
     val paused: Boolean = false,
     val autoScrolling: Boolean = false,
+    val videoRecording: Boolean = false,
+    val videoDurationSec: Int = 0,
     val count: Int = 0,
     val toast: String = "Ready",
     val settings: CaptureSettings = CaptureSettings()
@@ -92,4 +105,29 @@ fun computeBitmapDiff(a: Bitmap, b: Bitmap): Double {
         totalDiff += abs(ga - gb)
     }
     return totalDiff.toDouble() / pxA.size.toDouble()
+}
+
+
+/**
+ * Persistent storage for active/interrupted session screenshots.
+ * Stored in filesDir (never cacheDir) so locking the screen or OS kills never wipe shots.
+ */
+object SessionStorage {
+    private const val DIR_NAME = "active_session"
+
+    fun getSessionDir(context: Context): File {
+        return File(context.filesDir, DIR_NAME).apply { mkdirs() }
+    }
+
+    fun getSavedShots(context: Context): List<File> {
+        val dir = getSessionDir(context)
+        return (dir.listFiles { f -> f.isFile && f.extension.equals("jpg", ignoreCase = true) }
+            ?: emptyArray())
+            .sortedBy { it.name }
+    }
+
+    fun clearSavedShots(context: Context) {
+        val dir = getSessionDir(context)
+        dir.listFiles()?.forEach { it.delete() }
+    }
 }

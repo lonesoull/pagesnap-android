@@ -1,13 +1,17 @@
 package com.pagesnap.agent
 
+import android.Manifest
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -33,6 +37,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,16 +68,19 @@ class ScreenCaptureService : Service() {
     private var screenHeight = 2340
     private var screenDpi = 420
 
+    private lateinit var videoRecorder: VideoRecorderEngine
+
     // Floating HUD views
     private var hudView: LinearLayout? = null
     private var edgeStripView: View? = null
     private var tvCount: TextView? = null
     private var tvStatus: TextView? = null
     private var tvToast: TextView? = null
-    private var btnStart: Button? = null
+    private var idleRow: LinearLayout? = null
     private var activeRow: LinearLayout? = null
     private var btnPause: Button? = null
     private var btnScroll: Button? = null
+    private var btnVideoRec: Button? = null
 
     // Session state
     private val tripleTapDetector = TripleTapDetector()
@@ -82,21 +90,60 @@ class ScreenCaptureService : Service() {
     private var lastCaptureMs = 0L
     private val captureBusy = AtomicBoolean(false)
     private var pendingChangeRunnable: Runnable? = null
+    private var receiverRegistered = false
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                val st = SessionController.state.value
+                // Auto-pause PDF capture while screen is locked (keeps all saved shots safe)
+                if (st.active && !st.paused) {
+                    SessionController.state.value = st.copy(
+                        paused = true,
+                        autoScrolling = false,
+                        toast = "Screen locked — paused (${shotFiles.size} saved)"
+                    )
+                    refreshHud()
+                }
+                // Flush active MP4 recording cleanly so the file isn't corrupted when locked
+                if (videoRecorder.isRecording()) {
+                    stopVideoRecording()
+                }
+            }
+        }
+    }
 
     private val periodicCheckRunnable = object : Runnable {
         override fun run() {
             val st = SessionController.state.value
-            if (st.active && !st.paused && !st.autoScrolling && st.settings.autoPageChangeEnabled) {
+            if (st.active && !st.paused && !st.autoScrolling && !st.videoRecording && st.settings.autoPageChangeEnabled) {
                 checkAndCaptureIfChanged("Auto Page")
             }
             mainHandler.postDelayed(this, 1300L)
         }
     }
 
+    private val videoTimerRunnable = object : Runnable {
+        override fun run() {
+            val st = SessionController.state.value
+            if (st.videoRecording) {
+                val nextSec = st.videoDurationSec + 1
+                SessionController.state.value = st.copy(videoDurationSec = nextSec)
+                refreshHud()
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        videoRecorder = VideoRecorderEngine(this)
         createNotificationChannel()
+        if (!receiverRegistered) {
+            registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+            receiverRegistered = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -114,9 +161,18 @@ class ScreenCaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        val notif = buildNotification("PageSnap HUD active — tap Start to begin")
+        val notif = buildNotification("PageSnap HUD active — tap Start or Rec")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            val hasAudio = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasAudio) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            startForeground(NOTIF_ID, notif, fgType)
         } else {
             startForeground(NOTIF_ID, notif)
         }
@@ -125,7 +181,19 @@ class ScreenCaptureService : Service() {
         createFloatingHud()
         createTripleTapEdgeStrip()
 
-        SessionController.state.value = SessionController.state.value.copy(serviceRunning = true)
+        // Restore any unsaved screenshots from a previous/interrupted session
+        sessionDir = SessionStorage.getSessionDir(this)
+        shotFiles.clear()
+        shotFiles.addAll(SessionStorage.getSavedShots(this))
+        val restoredCount = shotFiles.size
+        SessionController.state.value = SessionController.state.value.copy(
+            serviceRunning = true,
+            active = restoredCount > 0,
+            paused = restoredCount > 0,
+            count = restoredCount,
+            toast = if (restoredCount > 0) "Resumed $restoredCount saved shots" else "Ready"
+        )
+        refreshHud()
         SessionController.captureCallback = { reason, force ->
             mainHandler.post { captureNow(reason, force) }
         }
@@ -150,7 +218,20 @@ class ScreenCaptureService : Service() {
         mediaProjection = mgr.getMediaProjection(resultCode, data)
         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                mainHandler.post { stopSelf() }
+                mainHandler.post {
+                    // Save any active video cleanly, and NEVER wipe unsaved screenshots!
+                    if (videoRecorder.isRecording()) {
+                        stopVideoRecording()
+                    }
+                    if (shotFiles.isNotEmpty()) {
+                        Toast.makeText(
+                            this@ScreenCaptureService,
+                            "Screen capture stopped. ${shotFiles.size} screenshots safely kept — open PageSnap to resume or save PDF.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    stopSelf()
+                }
             }
         }, mainHandler)
 
@@ -183,7 +264,6 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        // Top row: status + prominent live session counter + close
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -199,7 +279,7 @@ class ScreenCaptureService : Service() {
         val countBadge = TextView(this).apply {
             text = "0 SHOTS"
             setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 13f
+            textSize = 12f
             setPadding((8 * dp).toInt(), (2 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1E293B"))
@@ -220,15 +300,25 @@ class ScreenCaptureService : Service() {
         topRow.addView(btnClose)
         root.addView(topRow)
 
-        // Idle start button
-        val startBtn = makeSmallButton("▶ Start", "#16A34A") { startSession() }
-        btnStart = startBtn
-        root.addView(startBtn, LinearLayout.LayoutParams(
+        // Idle row: Start PDF session OR Start High-Quality Video Recording
+        val idRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val startBtn = makeSmallButton("▶ PDF Shots", "#16A34A") { startSession() }
+        val recBtn = makeSmallButton("🎥 Rec MP4", "#7C3AED") { toggleVideoRecording() }
+        btnVideoRec = recBtn
+
+        idRow.addView(startBtn, LinearLayout.LayoutParams(0, (34 * dp).toInt(), 1f).apply {
+            marginEnd = (4 * dp).toInt()
+        })
+        idRow.addView(recBtn, LinearLayout.LayoutParams(0, (34 * dp).toInt(), 1f))
+        idleRow = idRow
+        root.addView(idRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            (34 * dp).toInt()
+            LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = (6 * dp).toInt() })
 
-        // Active controls row
+        // Active PDF controls row
         val actRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -251,7 +341,6 @@ class ScreenCaptureService : Service() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = (6 * dp).toInt() })
 
-        // Mini toast line
         val toastTxt = TextView(this).apply {
             text = "3× tap edge or Vol-Down"
             setTextColor(Color.parseColor("#86EFAC"))
@@ -265,7 +354,7 @@ class ScreenCaptureService : Service() {
         ).apply { topMargin = (4 * dp).toInt() })
 
         val params = WindowManager.LayoutParams(
-            (215 * dp).toInt(),
+            (228 * dp).toInt(),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -276,7 +365,6 @@ class ScreenCaptureService : Service() {
             y = (120 * dp).toInt()
         }
 
-        // Make HUD draggable via top row
         var initX = 0
         var initY = 0
         var touchX = 0f
@@ -304,10 +392,6 @@ class ScreenCaptureService : Service() {
         windowManager.addView(root, params)
     }
 
-    /**
-     * Slim, movable semi-transparent edge strip on the right edge.
-     * Triple-tapping it triggers an instant on-demand screenshot without blocking normal browsing.
-     */
     private fun createTripleTapEdgeStrip() {
         if (edgeStripView != null) return
         val dp = resources.displayMetrics.density
@@ -391,12 +475,90 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    // --- Session Lifecycle ---
+    // --- High-Quality MP4 Video + Audio Recording ---
+
+    private fun toggleVideoRecording() {
+        val st = SessionController.state.value
+        if (st.videoRecording) {
+            stopVideoRecording()
+        } else {
+            startVideoRecording()
+        }
+    }
+
+    private fun startVideoRecording() {
+        val proj = mediaProjection ?: return
+        val settings = SessionController.state.value.settings
+        try {
+            videoRecorder.start(
+                mediaProjection = proj,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                screenDpi = screenDpi,
+                audioMode = settings.audioSourceMode,
+                targetFps = settings.videoFps,
+                bitrateMbps = settings.videoBitrateMbps
+            )
+            SessionController.state.value = SessionController.state.value.copy(
+                videoRecording = true,
+                videoDurationSec = 0,
+                toast = "Recording ${settings.audioSourceMode.name.lowercase()}…"
+            )
+            refreshHud()
+            mainHandler.removeCallbacks(videoTimerRunnable)
+            mainHandler.postDelayed(videoTimerRunnable, 1000L)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not start video: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun stopVideoRecording() {
+        mainHandler.removeCallbacks(videoTimerRunnable)
+        SessionController.state.value = SessionController.state.value.copy(
+            videoRecording = false,
+            toast = "Saving MP4…"
+        )
+        refreshHud()
+
+        serviceScope.launch {
+            try {
+                val savedPath = videoRecorder.stopAndSaveToDownloads()
+                withContext(Dispatchers.Main) {
+                    SessionController.state.value = SessionController.state.value.copy(
+                        videoDurationSec = 0,
+                        toast = "MP4 saved!"
+                    )
+                    refreshHud()
+                    Toast.makeText(
+                        this@ScreenCaptureService,
+                        "Video saved: $savedPath",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    SessionController.state.value = SessionController.state.value.copy(
+                        videoDurationSec = 0,
+                        toast = "Video save failed"
+                    )
+                    refreshHud()
+                    Toast.makeText(this@ScreenCaptureService, "Video error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // --- PDF Screenshot Session Lifecycle ---
 
     private fun startSession() {
-        cleanupSessionDir()
-        sessionDir = File(cacheDir, "session_${System.currentTimeMillis()}").apply { mkdirs() }
-        shotFiles.clear()
+        if (SessionController.state.value.videoRecording) {
+            Toast.makeText(this, "Stop video recording first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        sessionDir = SessionStorage.getSessionDir(this)
+        if (shotFiles.isEmpty()) {
+            shotFiles.addAll(SessionStorage.getSavedShots(this))
+        }
         lastBitmap?.recycle()
         lastBitmap = null
         tripleTapDetector.reset()
@@ -539,7 +701,7 @@ class ScreenCaptureService : Service() {
 
     private fun checkAndCaptureIfChanged(reason: String) {
         val st = SessionController.state.value
-        if (!st.active || st.paused || st.autoScrolling || !st.settings.autoPageChangeEnabled) return
+        if (!st.active || st.paused || st.autoScrolling || st.videoRecording || !st.settings.autoPageChangeEnabled) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastCaptureMs < 550L) return
 
@@ -599,10 +761,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun saveFrame(bmp: Bitmap, reason: String) {
-        val dir = sessionDir ?: File(cacheDir, "session_${System.currentTimeMillis()}").also {
-            it.mkdirs()
-            sessionDir = it
-        }
+        val dir = SessionStorage.getSessionDir(this).also { sessionDir = it }
         val num = shotFiles.size + 1
         val outFile = File(dir, "shot_%04d.jpg".format(num))
         FileOutputStream(outFile).use { fos ->
@@ -620,25 +779,36 @@ class ScreenCaptureService : Service() {
         refreshHud()
     }
 
+    private fun formatTimer(sec: Int): String {
+        val m = sec / 60
+        val s = sec % 60
+        return "%02d:%02d".format(m, s)
+    }
+
     private fun refreshHud() {
         val st = SessionController.state.value
-        tvCount?.text = "${st.count} SHOTS"
+        tvCount?.text = if (st.videoRecording) "REC ${formatTimer(st.videoDurationSec)}" else "${st.count} SHOTS"
+        tvCount?.setTextColor(Color.parseColor(if (st.videoRecording) "#F87171" else "#38BDF8"))
         tvToast?.text = st.toast
         tvStatus?.text = when {
+            st.videoRecording -> "Recording"
             st.active && st.autoScrolling -> "Scrolling…"
             st.active && st.paused -> "Paused"
             st.active -> "Active"
             else -> "Idle"
         }
-        btnStart?.visibility = if (st.active) View.GONE else View.VISIBLE
+        idleRow?.visibility = if (st.active) View.GONE else View.VISIBLE
         activeRow?.visibility = if (st.active) View.VISIBLE else View.GONE
         btnPause?.text = if (st.paused) "▶" else "⏸"
         btnScroll?.text = if (st.autoScrolling) "⏹" else "⬇ Scroll"
+        btnVideoRec?.text = if (st.videoRecording) "■ Save MP4" else "🎥 Rec MP4"
+        (btnVideoRec?.background as? GradientDrawable)?.setColor(
+            Color.parseColor(if (st.videoRecording) "#DC2626" else "#7C3AED")
+        )
     }
 
     private fun cleanupSessionDir() {
-        sessionDir?.deleteRecursively()
-        sessionDir = null
+        SessionStorage.clearSavedShots(this)
     }
 
     private fun createNotificationChannel() {
@@ -672,6 +842,9 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        if (videoRecorder.isRecording()) {
+            runCatching { videoRecorder.stopAndSaveToDownloads() }
+        }
         serviceScope.cancel()
         SessionController.captureCallback = null
         SessionController.pageChangeCallback = null
@@ -679,15 +852,21 @@ class ScreenCaptureService : Service() {
             serviceRunning = false,
             active = false,
             paused = false,
-            autoScrolling = false
+            autoScrolling = false,
+            videoRecording = false,
+            videoDurationSec = 0
         )
         hudView?.let { runCatching { windowManager.removeView(it) } }
         edgeStripView?.let { runCatching { windowManager.removeView(it) } }
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(screenOffReceiver) }
+            receiverRegistered = false
+        }
         lastBitmap?.recycle()
-        cleanupSessionDir()
+        // Intentionally preserve unsaved screenshots in SessionStorage so user never loses them!
         super.onDestroy()
     }
 }

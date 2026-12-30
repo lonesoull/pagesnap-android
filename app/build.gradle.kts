@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "1.0.0"
+val appVersionName = project.findProperty("APP_VERSION_NAME")?.toString() ?: "1.2.0"
 val appVersionCode = project.findProperty("APP_VERSION_CODE")?.toString()?.toIntOrNull() ?: 1
 
 android {
