@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">PageSnap Agent</string>
+    <string name="accessibility_service_label">PageSnap Auto-Scroll &amp; Volume Capture</string>
+    <string name="accessibility_service_description">Enables auto-scrolling long pages, detecting page changes, and triggering on-demand screenshots with the Volume Down button while a capture session is active.</string>
+</resources>
